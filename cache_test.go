@@ -248,6 +248,46 @@ func (suite *CacheSuite) TestCanCacheStuffWithPersistenceAndExpiration() {
 	suite.Assert().Equal(user.GetID().String(), detailedError.Value)
 }
 
+func (suite *CacheSuite) TestShouldExpirePersistedStuffInNewCache() {
+	firstCache := cache.New[User]("test", cache.CacheOptionPersistent).WithExpiration(250 * time.Millisecond)
+	user := User{ID: uuid.New(), Name: "Joe"}
+	err := firstCache.Set(user)
+	suite.Require().NoError(err, "Failed to set cached user: %+v", err)
+
+	time.Sleep(500 * time.Millisecond)
+
+	// A new cache (like a new process) must not return the expired record it reads from the disk
+	secondCache := cache.New[User]("test", cache.CacheOptionPersistent).WithExpiration(250 * time.Millisecond)
+	cached, err := secondCache.Get(user.GetID().String())
+	suite.Require().Error(err, "Getting a persisted user that should have expired did not fail")
+	suite.Require().Nil(cached, "Cached User is not nil")
+	suite.Assert().ErrorIs(err, errors.NotFound, "Getting a persisted user that should have expired did not fail with NotFound but with %+v", err)
+
+	// The expired record must have been removed from the disk
+	cacheFolder, _ := os.UserCacheDir()
+	filename := filepath.Join(cacheFolder, "test", uuid.NewSHA1(uuid.Nil, []byte(user.GetID().String())).String())
+	_, err = os.Stat(filename)
+	suite.Assert().Truef(os.IsNotExist(err), "The expired record %s was not removed from the disk", filename)
+}
+
+func (suite *CacheSuite) TestShouldRemoveExpiredStuffFromDisk() {
+	firstCache := cache.New[User]("test", cache.CacheOptionPersistent).WithExpiration(250 * time.Millisecond)
+	user := User{ID: uuid.New(), Name: "Joe"}
+	err := firstCache.Set(user)
+	suite.Require().NoError(err, "Failed to set cached user: %+v", err)
+
+	time.Sleep(500 * time.Millisecond)
+
+	// The record is expired in memory, the record on the disk must be removed too
+	_, err = firstCache.Get(user.GetID().String())
+	suite.Require().ErrorIs(err, errors.NotFound)
+
+	secondCache := cache.New[User]("test", cache.CacheOptionPersistent)
+	cached, err := secondCache.Get(user.GetID().String())
+	suite.Require().Error(err, "The expired record was still on the disk")
+	suite.Require().Nil(cached, "Cached User is not nil")
+}
+
 func (suite *CacheSuite) TestCanCacheStuffWithEncryption() {
 	encryptionKey := []byte("@v3ry#S3cr3tK3y!")
 	firstCache := cache.New[User]("test", cache.CacheOptionPersistent).WithEncryptionKey(encryptionKey)

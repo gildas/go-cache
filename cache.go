@@ -17,7 +17,7 @@ import (
 )
 
 // Cache is a cache
-type Cache[T interface{}] struct {
+type Cache[T any] struct {
 	Name          string
 	Items         sync.Map
 	Expiration    time.Duration
@@ -35,7 +35,8 @@ const (
 	CacheOptionPersistent
 )
 
-type record[T interface{}] struct {
+// record is a cache record with an optional expiration time.
+type record[T any] struct {
 	Item       T
 	Expiration uint64
 }
@@ -103,14 +104,12 @@ func (cache *Cache[T]) SetWithExpiration(item T, expiration time.Duration, key .
 
 			if data, err = json.Marshal(r); err == nil {
 				if err = os.MkdirAll(cache.folder, 0700); err == nil {
-					k = uuid.NewSHA1(uuid.Nil, []byte(k)).String()
-					filename := filepath.Join(cache.folder, k)
 					if len(cache.encryptionKey) > 0 {
 						if data, err = cache.encrypt(data); err != nil {
 							return
 						}
 					}
-					err = os.WriteFile(filename, data, 0600)
+					err = os.WriteFile(cache.filename(k), data, 0600)
 				}
 			}
 		}
@@ -120,42 +119,54 @@ func (cache *Cache[T]) SetWithExpiration(item T, expiration time.Duration, key .
 
 // Get gets an item from the cache
 func (cache *Cache[T]) Get(key string) (*T, error) {
-	item, found := cache.Items.Load(key)
-	if !found {
-		if cache.persistent {
-			filekey := uuid.NewSHA1(uuid.Nil, []byte(key)).String()
-			filename := filepath.Join(cache.folder, filekey)
-			if data, err := os.ReadFile(filename); err == nil {
-				var record record[T]
+	var r record[T]
 
-				if len(cache.encryptionKey) > 0 {
-					if data, err = cache.decrypt(data); err != nil {
-						return nil, err
-					}
-				}
-				if err = json.Unmarshal(data, &record); err == nil {
-					cache.Items.Store(key, record)
-					return &record.Item, nil
-				}
+	if item, found := cache.Items.Load(key); found {
+		r = item.(record[T])
+	} else if !cache.persistent {
+		return nil, errors.NotFound.With("key", key)
+	} else {
+		data, err := os.ReadFile(cache.filename(key))
+		if err != nil {
+			return nil, errors.NotFound.With("key", key)
+		}
+		if len(cache.encryptionKey) > 0 {
+			if data, err = cache.decrypt(data); err != nil {
+				return nil, err
 			}
 		}
-		return nil, errors.NotFound.With("key", key)
+		if err = json.Unmarshal(data, &r); err != nil {
+			return nil, errors.NotFound.With("key", key)
+		}
+		cache.Items.Store(key, r)
 	}
-	record := item.(record[T])
-	if record.Expiration > 0 && time.Now().UnixNano() > int64(record.Expiration) {
+
+	// If the item has expired, it is removed from the cache (memory and disk) and errors.NotFound is returned.
+	if r.isExpired() {
 		cache.Items.Delete(key)
 		if cache.persistent {
-			filename := filepath.Join(cache.folder, key)
-			_ = os.Remove(filename)
+			_ = os.Remove(cache.filename(key))
 		}
 		return nil, errors.NotFound.With("key", key)
 	}
-	return &record.Item, nil
+	return &r.Item, nil
+}
+
+// filename gets the name of the file that persists the given key
+func (cache *Cache[T]) filename(key string) string {
+	return filepath.Join(cache.folder, uuid.NewSHA1(uuid.Nil, []byte(key)).String())
+}
+
+// isExpired tells if the record has expired
+//
+// A record with no expiration never expires.
+func (r record[T]) isExpired() bool {
+	return r.Expiration > 0 && uint64(time.Now().UnixNano()) > r.Expiration
 }
 
 // Clear clears the cache
 func (cache *Cache[T]) Clear() error {
-	cache.Items.Range(func(key, value interface{}) bool {
+	cache.Items.Range(func(key, value any) bool {
 		cache.Items.Delete(key)
 		return true
 	})
