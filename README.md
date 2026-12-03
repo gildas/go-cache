@@ -46,7 +46,7 @@ If the `User` is not found in the cache, the `Get` method will return an error o
 You can also set the cache-wide expiration time:
 
 ```go
-cache := cache.New[User("mycache").WithExpiration(10 * time.Minute)
+cache := cache.New[User]("mycache").WithExpiration(10 * time.Minute)
 ```
 
 Or set the expiration time for a specific key:
@@ -66,11 +66,15 @@ cache := cache.New[User]("mycache", cache.CacheOptionPersistent)
 
 The cache files are stored in the [os.UserCacheDir](https://pkg.go.dev/os#UserCacheDir) directory, in a subdirectory named after the cache name.
 
+The expiration time is stored with each item, so an item read from the disk by another cache (e.g. in another process) still expires at the time it was set with. Expired items are removed from the disk when they are read.
+
+The cache is safe for concurrent use by multiple goroutines, and persistent caches can be shared between processes as the files are written atomically. Configure the cache (`WithExpiration`, `WithEncryptionKey`) before using it.
+
 The cache can be encrypted:
 
 ```go
-cache := cache.New[User]("mycache", cache.CacheOptionPersistent).WithEncryption("mysecret")
-cache := cache.New[User]("mycache").WithEncryption("mysecret")
+cache := cache.New[User]("mycache", cache.CacheOptionPersistent).WithEncryptionKey([]byte("@v3ry#S3cr3tK3y!"))
+cache := cache.New[User]("mycache").WithEncryptionKey([]byte("@v3ry#S3cr3tK3y!"))
 ```
 
 Setting the encryption key turns on the persistent option automatically.

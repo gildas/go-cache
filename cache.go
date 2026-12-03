@@ -17,7 +17,16 @@ import (
 )
 
 // Cache is a cache
-type Cache[T interface{}] struct {
+//
+// Set, SetWithExpiration, Get, and Clear are safe for concurrent use by multiple goroutines.
+// Persistent caches are also safe to share between processes: files are written atomically.
+//
+// WithExpiration and WithEncryptionKey are meant to configure the cache before it is used,
+// they must not be called concurrently with the other methods.
+//
+// Get returns a copy of the cached item. As the copy is shallow, the slices, maps, and pointers
+// of the item are shared with the cache and must not be modified.
+type Cache[T any] struct {
 	Name          string
 	Items         sync.Map
 	Expiration    time.Duration
@@ -35,7 +44,8 @@ const (
 	CacheOptionPersistent
 )
 
-type record[T interface{}] struct {
+// record is a cache record with an optional expiration time.
+type record[T any] struct {
 	Item       T
 	Expiration uint64
 }
@@ -97,65 +107,107 @@ func (cache *Cache[T]) SetWithExpiration(item T, expiration time.Duration, key .
 		r = record[T]{Item: item, Expiration: uint64(time.Now().Add(expiration).UnixNano())}
 	}
 	for _, k := range key {
-		cache.Items.Store(k, r)
+		cache.Items.Store(k, &r)
 		if cache.persistent {
 			var data []byte
 
 			if data, err = json.Marshal(r); err == nil {
-				if err = os.MkdirAll(cache.folder, 0700); err == nil {
-					k = uuid.NewSHA1(uuid.Nil, []byte(k)).String()
-					filename := filepath.Join(cache.folder, k)
-					if len(cache.encryptionKey) > 0 {
-						if data, err = cache.encrypt(data); err != nil {
-							return
-						}
+				if len(cache.encryptionKey) > 0 {
+					if data, err = cache.encrypt(data); err != nil {
+						return
 					}
-					err = os.WriteFile(filename, data, 0600)
 				}
+				err = cache.writeFile(cache.filename(k), data)
 			}
 		}
 	}
 	return
 }
 
+// writeFile writes the data to the file atomically
+func (cache *Cache[T]) writeFile(filename string, data []byte) (err error) {
+	// The data is written to a temporary file in the cache folder, which is then renamed to the target file.
+	// This way, concurrent readers (goroutines or other processes) never see a partially written file,
+	// and concurrent writers cannot interleave their data.
+	if err = os.MkdirAll(cache.folder, 0700); err != nil {
+		return err
+	}
+	temp, err := os.CreateTemp(cache.folder, ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			_ = temp.Close()
+			_ = os.Remove(temp.Name())
+		}
+	}()
+	if err = temp.Chmod(0600); err != nil {
+		return err
+	}
+	if _, err = temp.Write(data); err != nil {
+		return err
+	}
+	if err = temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(temp.Name(), filename)
+}
+
 // Get gets an item from the cache
 func (cache *Cache[T]) Get(key string) (*T, error) {
-	item, found := cache.Items.Load(key)
-	if !found {
-		if cache.persistent {
-			filekey := uuid.NewSHA1(uuid.Nil, []byte(key)).String()
-			filename := filepath.Join(cache.folder, filekey)
-			if data, err := os.ReadFile(filename); err == nil {
-				var record record[T]
+	var r *record[T]
 
-				if len(cache.encryptionKey) > 0 {
-					if data, err = cache.decrypt(data); err != nil {
-						return nil, err
-					}
-				}
-				if err = json.Unmarshal(data, &record); err == nil {
-					cache.Items.Store(key, record)
-					return &record.Item, nil
-				}
+	if item, found := cache.Items.Load(key); found {
+		r = item.(*record[T])
+	} else if !cache.persistent {
+		return nil, errors.NotFound.With("key", key)
+	} else {
+		data, err := os.ReadFile(cache.filename(key))
+		if err != nil {
+			return nil, errors.NotFound.With("key", key)
+		}
+		if len(cache.encryptionKey) > 0 {
+			if data, err = cache.decrypt(data); err != nil {
+				return nil, err
 			}
 		}
-		return nil, errors.NotFound.With("key", key)
+		var fromDisk record[T]
+		if err = json.Unmarshal(data, &fromDisk); err != nil {
+			return nil, errors.NotFound.With("key", key)
+		}
+		// If another goroutine stored a record while we were reading the disk, its record is newer than ours
+		item, _ := cache.Items.LoadOrStore(key, &fromDisk)
+		r = item.(*record[T])
 	}
-	record := item.(record[T])
-	if record.Expiration > 0 && time.Now().UnixNano() > int64(record.Expiration) {
-		cache.Items.Delete(key)
-		if cache.persistent {
-			filename := filepath.Join(cache.folder, key)
-			_ = os.Remove(filename)
+
+	// If the item has expired, it is removed from the cache (memory and disk) and errors.NotFound is returned.
+	// We only remove the record we looked at: if another goroutine stored a new record meanwhile, it is kept.
+	if r.isExpired() {
+		if cache.Items.CompareAndDelete(key, r) && cache.persistent {
+			_ = os.Remove(cache.filename(key))
 		}
 		return nil, errors.NotFound.With("key", key)
 	}
-	return &record.Item, nil
+	item := r.Item
+	return &item, nil
+}
+
+// filename gets the name of the file that persists the given key
+func (cache *Cache[T]) filename(key string) string {
+	return filepath.Join(cache.folder, uuid.NewSHA1(uuid.Nil, []byte(key)).String())
+}
+
+// isExpired tells if the record has expired
+//
+// A record with no expiration never expires.
+func (r record[T]) isExpired() bool {
+	return r.Expiration > 0 && uint64(time.Now().UnixNano()) > r.Expiration
 }
 
 // Clear clears the cache
 func (cache *Cache[T]) Clear() error {
-	cache.Items.Range(func(key, value interface{}) bool {
+	cache.Items.Range(func(key, value any) bool {
 		cache.Items.Delete(key)
 		return true
 	})
