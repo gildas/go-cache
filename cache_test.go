@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -344,4 +345,81 @@ func (suite *CacheSuite) TestShouldFailWithInvalidEncyptionKey() {
 	cached, err := thirdCache.Get(user.GetID().String())
 	suite.Require().Error(err, "Getting a cached user that should have expired did not fail")
 	suite.Require().Nil(cached, "Cached User is not nil")
+}
+
+func (suite *CacheSuite) TestShouldBeThreadSafe() {
+	const (
+		writers    = 8
+		readers    = 8
+		iterations = 200
+	)
+	encryptionKey := []byte("@v3ry#S3cr3tK3y!")
+	name := "test-concurrency"
+	key := "concurrent-key"
+	writer := cache.New[User](name, cache.CacheOptionPersistent).WithEncryptionKey(encryptionKey).WithExpiration(time.Minute)
+	defer func() { _ = writer.Clear() }()
+
+	// Values of different lengths, so torn or interleaved writes show up as corrupted files
+	values := make([]User, writers)
+	for i := range values {
+		values[i] = User{ID: uuid.New(), Name: strings.Repeat(fmt.Sprintf("%d", i), 10+i*100)}
+	}
+	isValid := func(user User) bool {
+		for _, value := range values {
+			if value == user {
+				return true
+			}
+		}
+		return false
+	}
+	suite.Require().NoError(writer.Set(values[0], key))
+
+	var wg sync.WaitGroup
+	errs := make(chan error, writers*iterations+readers*iterations)
+
+	for w := 0; w < writers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				if err := writer.SetWithExpiration(values[w], time.Minute, key); err != nil {
+					errs <- fmt.Errorf("writer %d: failed to set: %w", w, err)
+				}
+				if cached, err := writer.Get(key); err != nil {
+					errs <- fmt.Errorf("writer %d: failed to get from memory: %w", w, err)
+				} else if !isValid(*cached) {
+					errs <- fmt.Errorf("writer %d: got an invalid value from memory", w)
+				}
+			}
+		}(w)
+	}
+	for r := 0; r < readers; r++ {
+		wg.Add(1)
+		go func(r int) {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				// A new cache instance reads from the disk, like another process would
+				reader := cache.New[User](name, cache.CacheOptionPersistent).WithEncryptionKey(encryptionKey)
+				cached, err := reader.Get(key)
+				if err != nil {
+					errs <- fmt.Errorf("reader %d: failed to get from disk: %w", r, err)
+					continue
+				}
+				if !isValid(*cached) {
+					errs <- fmt.Errorf("reader %d: got an invalid value from disk", r)
+				}
+			}
+		}(r)
+	}
+	wg.Wait()
+	close(errs)
+
+	failures := 0
+	for err := range errs {
+		if failures < 5 {
+			suite.T().Log(err)
+		}
+		failures++
+	}
+	suite.Assert().Zero(failures, "%d concurrent operations failed", failures)
 }

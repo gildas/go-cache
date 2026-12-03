@@ -68,6 +68,8 @@ The cache files are stored in the [os.UserCacheDir](https://pkg.go.dev/os#UserCa
 
 The expiration time is stored with each item, so an item read from the disk by another cache (e.g. in another process) still expires at the time it was set with. Expired items are removed from the disk when they are read.
 
+The cache is safe for concurrent use by multiple goroutines, and persistent caches can be shared between processes as the files are written atomically. Configure the cache (`WithExpiration`, `WithEncryptionKey`) before using it.
+
 The cache can be encrypted:
 
 ```go
