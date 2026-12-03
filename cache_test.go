@@ -423,3 +423,147 @@ func (suite *CacheSuite) TestShouldBeThreadSafe() {
 	}
 	suite.Assert().Zero(failures, "%d concurrent operations failed", failures)
 }
+
+func (suite *CacheSuite) TestCanDeleteStuff() {
+	cache := cache.New[User]("test")
+	user := User{ID: uuid.New(), Name: "Joe"}
+	suite.Require().NoError(cache.Set(user, "joe"))
+
+	err := cache.Delete("joe")
+	suite.Require().NoError(err, "Failed to delete cached user: %+v", err)
+
+	cached, err := cache.Get("joe")
+	suite.Require().ErrorIs(err, errors.NotFound, "Getting a deleted user should fail with NotFound")
+	suite.Assert().Nil(cached)
+}
+
+func (suite *CacheSuite) TestCanDeletePersistedStuff() {
+	firstCache := cache.New[User]("test", cache.CacheOptionPersistent)
+	user := User{ID: uuid.New(), Name: "Joe"}
+	suite.Require().NoError(firstCache.Set(user, "joe-persisted"))
+
+	err := firstCache.Delete("joe-persisted")
+	suite.Require().NoError(err, "Failed to delete cached user: %+v", err)
+
+	_, err = firstCache.Get("joe-persisted")
+	suite.Require().ErrorIs(err, errors.NotFound, "Getting a deleted user from memory should fail with NotFound")
+
+	// A new cache (like a new process) must not find the deleted record on the disk
+	secondCache := cache.New[User]("test", cache.CacheOptionPersistent)
+	_, err = secondCache.Get("joe-persisted")
+	suite.Require().ErrorIs(err, errors.NotFound, "Getting a deleted user from the disk should fail with NotFound")
+
+	cacheFolder, _ := os.UserCacheDir()
+	filename := filepath.Join(cacheFolder, "test", uuid.NewSHA1(uuid.Nil, []byte("joe-persisted")).String())
+	suite.Assert().NoFileExists(filename, "The deleted record should be removed from the disk")
+}
+
+func (suite *CacheSuite) TestCanDeleteUnknownStuff() {
+	memoryCache := cache.New[User]("test")
+	suite.Assert().NoError(memoryCache.Delete("unknown"), "Deleting an unknown key from memory should not fail")
+
+	persistentCache := cache.New[User]("test", cache.CacheOptionPersistent)
+	suite.Assert().NoError(persistentCache.Delete("unknown"), "Deleting an unknown key from the disk should not fail")
+
+	user := User{ID: uuid.New(), Name: "Joe"}
+	suite.Require().NoError(persistentCache.Set(user, "joe-twice"))
+	suite.Require().NoError(persistentCache.Delete("joe-twice"))
+	suite.Assert().NoError(persistentCache.Delete("joe-twice"), "Deleting a key twice should not fail")
+}
+
+func (suite *CacheSuite) TestCanDeleteSeveralKeys() {
+	cache := cache.New[User]("test", cache.CacheOptionPersistent)
+	joe := User{ID: uuid.New(), Name: "Joe"}
+	jane := User{ID: uuid.New(), Name: "Jane"}
+	suite.Require().NoError(cache.Set(joe, "joe-several"))
+	suite.Require().NoError(cache.Set(jane, "jane-several"))
+
+	suite.Require().NoError(cache.Delete("joe-several", "jane-several", "unknown"))
+
+	_, err := cache.Get("joe-several")
+	suite.Assert().ErrorIs(err, errors.NotFound)
+	_, err = cache.Get("jane-several")
+	suite.Assert().ErrorIs(err, errors.NotFound)
+}
+
+func (suite *CacheSuite) TestShouldDeleteOnlyTheGivenKeys() {
+	cache := cache.New[User]("test", cache.CacheOptionPersistent)
+	user := User{ID: uuid.New(), Name: "Joe"}
+	// The user is stored under "joe-only", its ID, and its name
+	suite.Require().NoError(cache.Set(user, "joe-only"))
+
+	suite.Require().NoError(cache.Delete("joe-only"))
+
+	_, err := cache.Get("joe-only")
+	suite.Assert().ErrorIs(err, errors.NotFound)
+	cached, err := cache.Get(user.GetID().String())
+	suite.Require().NoError(err, "The user should still be available under its ID")
+	suite.Assert().Equal(user, *cached)
+
+	suite.Require().NoError(cache.Delete(user.GetID().String(), user.GetName()))
+	_, err = cache.Get(user.GetID().String())
+	suite.Assert().ErrorIs(err, errors.NotFound)
+	_, err = cache.Get(user.GetName())
+	suite.Assert().ErrorIs(err, errors.NotFound)
+}
+
+func (suite *CacheSuite) TestCanDeleteConcurrently() {
+	const workers, iterations = 8, 200
+	name := "test-concurrency-delete"
+	key := "concurrent-key"
+	shared := cache.New[User](name, cache.CacheOptionPersistent).WithExpiration(time.Minute)
+	defer func() { _ = shared.Clear() }()
+	user := User{ID: uuid.New(), Name: "Joe"}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 3*workers*iterations)
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < iterations; i++ {
+				switch i % 3 {
+				case 0:
+					if err := shared.Set(user, key); err != nil {
+						errs <- fmt.Errorf("failed to set: %w", err)
+					}
+				case 1:
+					if err := shared.Delete(key); err != nil {
+						errs <- fmt.Errorf("failed to delete: %w", err)
+					}
+				default:
+					// A deleted key is not found, any other result is an error
+					if cached, err := cache.New[User](name, cache.CacheOptionPersistent).Get(key); err != nil && !errors.Is(err, errors.NotFound) {
+						errs <- fmt.Errorf("failed to get: %w", err)
+					} else if err == nil && *cached != user {
+						errs <- fmt.Errorf("got an invalid user")
+					}
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	failures := 0
+	for err := range errs {
+		if failures < 5 {
+			suite.T().Log(err)
+		}
+		failures++
+	}
+	suite.Assert().Zero(failures, "%d concurrent operations failed", failures)
+}
+
+func (suite *CacheSuite) TestShouldFailToDeleteWhenTheRecordCannotBeRemoved() {
+	cache := cache.New[User]("test", cache.CacheOptionPersistent)
+	key := "cannot-be-removed"
+
+	// A non-empty folder where the record file should be cannot be removed with os.Remove
+	cacheFolder, _ := os.UserCacheDir()
+	filename := filepath.Join(cacheFolder, "test", uuid.NewSHA1(uuid.Nil, []byte(key)).String())
+	suite.Require().NoError(os.MkdirAll(filepath.Join(filename, "blocker"), 0700))
+	defer func() { _ = os.RemoveAll(filename) }()
+
+	err := cache.Delete(key)
+	suite.Assert().Error(err, "Deleting a record that cannot be removed should fail")
+}

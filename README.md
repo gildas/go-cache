@@ -58,6 +58,14 @@ err := cache.SetWithExpiration(user, 10 * time.Minute)
 
 If the `User` is expired, the `Get` method will return an error of type [errors.NotFound](https://pkg.go.dev/github.com/gildas/go-errors#NotFound).
 
+You can delete one or more keys from the cache (memory and disk):
+
+```go
+err := cache.Delete("key1", "key2")
+```
+
+Deleting a key that is not in the cache is not an error, so `Delete` can be used to invalidate a key whether it is cached or not. As `Set` can store an item under several keys (the given keys, its ID, its name), the item stays available under the keys that were not deleted.
+
 The cache can be persisted to disk:
 
 ```go

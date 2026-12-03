@@ -193,6 +193,24 @@ func (cache *Cache[T]) Get(key string) (*T, error) {
 	return &item, nil
 }
 
+// Delete deletes the items stored under the given keys from the cache (memory and disk)
+//
+// Deleting a key that is not in the cache is not an error, so Delete can be used to invalidate a key
+// whether it is cached or not.
+//
+// An item stored under several keys (see Set) is still available under the keys that were not deleted.
+func (cache *Cache[T]) Delete(keys ...string) error {
+	for _, key := range keys {
+		cache.Items.Delete(key)
+		if cache.persistent {
+			if err := os.Remove(cache.filename(key)); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // filename gets the name of the file that persists the given key
 func (cache *Cache[T]) filename(key string) string {
 	return filepath.Join(cache.folder, uuid.NewSHA1(uuid.Nil, []byte(key)).String())
